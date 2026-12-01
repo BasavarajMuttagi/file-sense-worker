@@ -1,22 +1,25 @@
-import { createClient } from "@libsql/client/web";
-import { drizzle } from "drizzle-orm/libsql";
-import { relations } from "./schema";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+
+import { relations } from "./schema.js";
 
 let cachedDb: ReturnType<typeof drizzle<typeof relations>> | null = null;
 let cachedUrl: string | null = null;
 
-export function getDb(env: { DATABASE_URL: string; TOKEN: string }) {
-  if (cachedDb && cachedUrl === env.DATABASE_URL) {
+export function getDb(databaseUrl = process.env.DATABASE_URL) {
+  if (!databaseUrl) {
+    throw new Error("DATABASE_URL is not configured");
+  }
+
+  if (cachedDb && cachedUrl === databaseUrl) {
     return cachedDb;
   }
-  const client = createClient({
-    url: env.DATABASE_URL,
-    authToken: env.TOKEN,
-  });
+
+  const client = postgres(databaseUrl);
   cachedDb = drizzle({ client, relations });
-  cachedUrl = env.DATABASE_URL;
+  cachedUrl = databaseUrl;
   return cachedDb;
 }
 
-export * from "./schema";
+export * from "./schema.js";
 export default getDb;
