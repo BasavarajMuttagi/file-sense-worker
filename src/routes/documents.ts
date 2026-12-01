@@ -1,23 +1,22 @@
-import { getAuth } from "@clerk/hono";
 import { and, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
 import { documents, getDb, projects } from "../db/index.js";
+import { requireAuth } from "../middleware/auth.js";
 import { removeStorageObject } from "../services/storage.js";
-import { getVectorIndex } from "../services/vector.js";
+import type { AppEnv } from "../types/hono.js";
 import {
   documentIdParamSchema,
   projectDocumentsParamSchema,
 } from "../validators/document.js";
 
-const documentsRoute = new Hono<{ Bindings: Env }>();
+const documentsRoute = new Hono<AppEnv>();
+
+documentsRoute.use("*", requireAuth);
 
 documentsRoute.get("/:id", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = documentIdParamSchema.safeParse({
     id: c.req.param("id"),
@@ -28,7 +27,7 @@ documentsRoute.get("/:id", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [docWithProject] = await db
     .select({
       id: documents.id,
@@ -61,10 +60,7 @@ documentsRoute.get("/:id", async (c) => {
 });
 
 documentsRoute.get("/project/:projectId", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = projectDocumentsParamSchema.safeParse({
     projectId: c.req.param("projectId"),
@@ -75,11 +71,16 @@ documentsRoute.get("/project/:projectId", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .select({ id: projects.id })
     .from(projects)
-    .where(and(eq(projects.id, paramParsed.data.projectId), eq(projects.userId, userId)))
+    .where(
+      and(
+        eq(projects.id, paramParsed.data.projectId),
+        eq(projects.userId, userId),
+      ),
+    )
     .limit(1);
 
   if (!project) {
@@ -106,10 +107,7 @@ documentsRoute.get("/project/:projectId", async (c) => {
 });
 
 documentsRoute.delete("/:id", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = documentIdParamSchema.safeParse({
     id: c.req.param("id"),
@@ -120,7 +118,7 @@ documentsRoute.delete("/:id", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [docWithProject] = await db
     .select({
       id: documents.id,
@@ -140,16 +138,10 @@ documentsRoute.delete("/:id", async (c) => {
   }
 
   if (docWithProject.storageUrl) {
-    await removeStorageObject(docWithProject.storageUrl, c.env);
+    await removeStorageObject(docWithProject.storageUrl);
   }
 
-  try {
-    const vectorIndex = getVectorIndex(c.env);
-    await vectorIndex.delete({ filter: `docId = '${docWithProject.id}'` });
-  } catch (err) {
-    console.error("Failed to delete document vector chunks:", err);
-  }
-
+  // Deleting document cascades to document_chunks in Postgres
   await db.delete(documents).where(eq(documents.id, docWithProject.id));
   return c.json({ message: "Document deleted" });
 });

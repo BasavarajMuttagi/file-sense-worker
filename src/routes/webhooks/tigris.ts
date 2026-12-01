@@ -4,11 +4,14 @@ import { Hono } from "hono";
 import { documents, getDb, projects } from "../../db/index.js";
 import { dispatchDocumentProcessing } from "../../services/box.js";
 import { removeStorageObject } from "../../services/storage.js";
-import { getVectorIndex } from "../../services/vector.js";
-import { MAX_FILE_SIZE_BYTES } from "../../validators/upload.js";
+import type { AppEnv } from "../../types/hono.js";
+import {
+  isAllowedFileName,
+  MAX_FILE_SIZE_BYTES,
+} from "../../validators/upload.js";
 import { tigrisWebhookSchema } from "../../validators/webhook.js";
 
-const webhooks = new Hono<{ Bindings: Env }>();
+const webhooks = new Hono<AppEnv>();
 
 interface ParsedStoragePath {
   userId: string;
@@ -16,10 +19,6 @@ interface ParsedStoragePath {
   storagePath: string;
   fileName: string;
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function parseStoragePath(key?: string): ParsedStoragePath | null {
   if (!key || typeof key !== "string") {
@@ -65,22 +64,13 @@ function getMimeType(fileName: string): string {
   const map: Record<string, string> = {
     pdf: "application/pdf",
     txt: "text/plain",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    png: "image/png",
-    webp: "image/webp",
-    doc: "application/msword",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    md: "text/markdown",
   };
   return map[ext ?? ""] ?? "application/octet-stream";
 }
 
-// ---------------------------------------------------------------------------
-// Event Handlers
-// ---------------------------------------------------------------------------
-
-async function handleObjectDeleted(env: Env, storagePath: string): Promise<void> {
-  const db = getDb(env);
+async function handleObjectDeleted(storagePath: string): Promise<void> {
+  const db = getDb();
 
   const [doc] = await db
     .select({ id: documents.id })
@@ -92,25 +82,16 @@ async function handleObjectDeleted(env: Env, storagePath: string): Promise<void>
     return;
   }
 
-  try {
-    const vectorIndex = getVectorIndex(env);
-    await vectorIndex.delete({ filter: `docId = '${doc.id}'` });
-  } catch (err) {
-    console.error("Webhook vector delete error:", err);
-  }
-
+  // Deleting document cascades to document_chunks in Postgres
   await db.delete(documents).where(eq(documents.id, doc.id));
 }
 
 async function handleObjectCreated(
-  env: Env,
-  ctx: { waitUntil: (promise: Promise<unknown>) => void },
   path: ParsedStoragePath,
   size?: number | string,
 ): Promise<void> {
-  const db = getDb(env);
+  const db = getDb();
 
-  // Verify project existence and ownership
   const [project] = await db
     .select({ id: projects.id })
     .from(projects)
@@ -121,7 +102,6 @@ async function handleObjectCreated(
     return;
   }
 
-  // Prevent duplicate document creation
   const [existing] = await db
     .select({ id: documents.id })
     .from(documents)
@@ -137,7 +117,25 @@ async function handleObjectCreated(
   const docId = crypto.randomUUID();
   const fileSize = Number(size) || 0;
 
-  // Enforce 25MB limit: mark as error, remove from storage, and skip expensive OCR / vector processing
+  if (!isAllowedFileName(path.fileName)) {
+    console.warn(
+      `[Webhook] Unsupported file type for ${path.fileName}. Marking as error and removing from storage.`,
+    );
+    await db.insert(documents).values({
+      id: docId,
+      projectId: path.projectId,
+      title,
+      fileName: path.fileName,
+      mimeType,
+      fileSize,
+      storageUrl: path.storagePath,
+      status: "error",
+      chunkCount: 0,
+    });
+    await removeStorageObject(path.storagePath);
+    return;
+  }
+
   if (fileSize > MAX_FILE_SIZE_BYTES) {
     console.warn(
       `[Webhook] File ${path.fileName} (${fileSize} bytes) exceeds 25MB limit. Marking as error and removing from storage.`,
@@ -153,11 +151,13 @@ async function handleObjectCreated(
       status: "error",
       chunkCount: 0,
     });
-    await removeStorageObject(path.storagePath, env);
+    await removeStorageObject(path.storagePath);
     return;
   }
 
-  const initialStatus = env.UPSTASH_BOX_API_KEY ? "processing" : "created";
+  const initialStatus = process.env.UPSTASH_BOX_API_KEY
+    ? "processing"
+    : "created";
 
   await db.insert(documents).values({
     id: docId,
@@ -171,23 +171,19 @@ async function handleObjectCreated(
     chunkCount: 0,
   });
 
-  if (env.UPSTASH_BOX_API_KEY) {
-    ctx.waitUntil(
-      dispatchDocumentProcessing(env, {
-        documentId: docId,
-        storagePath: path.storagePath,
-        userId: path.userId,
-        projectId: path.projectId,
-        fileName: path.fileName,
-        mimeType,
-      }),
-    );
+  if (process.env.UPSTASH_BOX_API_KEY) {
+    void dispatchDocumentProcessing({
+      documentId: docId,
+      storagePath: path.storagePath,
+      userId: path.userId,
+      projectId: path.projectId,
+      fileName: path.fileName,
+      mimeType,
+    }).catch((err) => {
+      console.error("[Webhook] Background document processing failed:", err);
+    });
   }
 }
-
-// ---------------------------------------------------------------------------
-// Webhook Route
-// ---------------------------------------------------------------------------
 
 webhooks.post("/", async (c) => {
   const rawBody = await c.req.json();
@@ -207,14 +203,9 @@ webhooks.post("/", async (c) => {
       }
 
       if (isDeleteEvent(event.eventName)) {
-        await handleObjectDeleted(c.env, parsedPath.storagePath);
+        await handleObjectDeleted(parsedPath.storagePath);
       } else if (isCreateEvent(event.eventName)) {
-        await handleObjectCreated(
-          c.env,
-          c.executionCtx,
-          parsedPath,
-          event.object?.size,
-        );
+        await handleObjectCreated(parsedPath, event.object?.size);
       }
     } catch (err) {
       console.error("Webhook event processing error:", err);

@@ -1,23 +1,24 @@
-import { getAuth } from "@clerk/hono";
 import { handleClientUpload } from "@tigrisdata/storage";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
 import { getDb, projects } from "../db/index.js";
+import { requireAuth } from "../middleware/auth.js";
 import { getTigrisConfig } from "../services/storage.js";
-import { uploadSchema } from "../validators/upload.js";
+import type { AppEnv } from "../types/hono.js";
+import { resolveContentType, uploadSchema } from "../validators/upload.js";
 
-const uploadRoute = new Hono<{ Bindings: Env }>();
+const uploadRoute = new Hono<AppEnv>();
+
+uploadRoute.use("*", requireAuth);
 
 uploadRoute.post("/", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const rawBody = await c.req.json();
-  const rawObject = typeof rawBody === "object" && rawBody !== null ? rawBody : {};
+  const rawObject =
+    typeof rawBody === "object" && rawBody !== null ? rawBody : {};
   const queryProjectId = c.req.query("projectId");
   const parsed = uploadSchema.safeParse({
     projectId: queryProjectId,
@@ -31,8 +32,9 @@ uploadRoute.post("/", async (c) => {
   }
 
   const { projectId, name: fileName, action, contentType } = parsed.data;
+  const resolvedContentType = resolveContentType(fileName, contentType);
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .select({ id: projects.id })
     .from(projects)
@@ -47,13 +49,13 @@ uploadRoute.post("/", async (c) => {
   const safeFileName = fileName.replace(/[^a-z0-9.-]/gi, "_");
   const storagePath = `${userId}/projects/${projectId}/${timestamp}-${safeFileName}`;
 
-  const tigrisConfig = getTigrisConfig(c.env);
+  const tigrisConfig = getTigrisConfig();
 
   const uploadResult = await handleClientUpload(
     {
       action,
       name: storagePath,
-      contentType,
+      contentType: resolvedContentType,
     },
     tigrisConfig,
   );

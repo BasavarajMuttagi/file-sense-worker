@@ -8,7 +8,9 @@ export interface TigrisEnv {
   TIGRIS_STORAGE_BUCKET?: string;
 }
 
-export function getTigrisConfig(env: TigrisEnv): TigrisConfig & { bucket: string } {
+export function getTigrisConfig(
+  env: TigrisEnv = process.env,
+): TigrisConfig & { bucket: string } {
   const bucket =
     env.TIGRIS_STORAGE_BUCKET ||
     env.TIGRIS_BUCKET_NAME ||
@@ -26,7 +28,7 @@ export function getTigrisConfig(env: TigrisEnv): TigrisConfig & { bucket: string
 
 export async function getStoragePresignedDownloadUrl(
   key: string,
-  env: TigrisEnv,
+  env: TigrisEnv = process.env,
   expiresInSeconds = 3600,
 ): Promise<string | null> {
   const config = getTigrisConfig(env);
@@ -47,7 +49,10 @@ export async function getStoragePresignedDownloadUrl(
   }
 }
 
-export async function removeStorageObject(key: string, env: TigrisEnv) {
+export async function removeStorageObject(
+  key: string,
+  env: TigrisEnv = process.env,
+) {
   const config = getTigrisConfig(env);
   try {
     const res = await remove(key, { config });

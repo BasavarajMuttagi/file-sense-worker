@@ -1,23 +1,22 @@
-import { getAuth } from "@clerk/hono";
 import { and, count, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
 import { documents, getDb, projects } from "../db/index.js";
+import { requireAuth } from "../middleware/auth.js";
 import { removeStorageObject } from "../services/storage.js";
-import { getVectorIndex } from "../services/vector.js";
+import type { AppEnv } from "../types/hono.js";
 import {
   createProjectSchema,
   projectIdParamSchema,
 } from "../validators/project.js";
 
-const projectsRoute = new Hono<{ Bindings: Env }>();
+const projectsRoute = new Hono<AppEnv>();
+
+projectsRoute.use("*", requireAuth);
 
 projectsRoute.post("/", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const body = await c.req.json();
   const parsed = createProjectSchema.safeParse(body);
@@ -27,7 +26,7 @@ projectsRoute.post("/", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .insert(projects)
     .values({
@@ -45,12 +44,9 @@ projectsRoute.post("/", async (c) => {
 });
 
 projectsRoute.get("/", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
-  const db = getDb(c.env);
+  const db = getDb();
   const projectList = await db
     .select({
       id: projects.id,
@@ -70,10 +66,7 @@ projectsRoute.get("/", async (c) => {
 });
 
 projectsRoute.get("/:id", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = projectIdParamSchema.safeParse({
     id: c.req.param("id"),
@@ -84,7 +77,7 @@ projectsRoute.get("/:id", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .select()
     .from(projects)
@@ -112,10 +105,7 @@ projectsRoute.get("/:id", async (c) => {
 });
 
 projectsRoute.get("/:id/documents", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = projectIdParamSchema.safeParse({
     id: c.req.param("id"),
@@ -126,7 +116,7 @@ projectsRoute.get("/:id/documents", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .select({ id: projects.id })
     .from(projects)
@@ -154,10 +144,7 @@ projectsRoute.get("/:id/documents", async (c) => {
 });
 
 projectsRoute.delete("/:id", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = projectIdParamSchema.safeParse({
     id: c.req.param("id"),
@@ -168,7 +155,7 @@ projectsRoute.delete("/:id", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [project] = await db
     .select()
     .from(projects)
@@ -179,15 +166,6 @@ projectsRoute.delete("/:id", async (c) => {
     throw new HTTPException(404, { message: "Project not found" });
   }
 
-  try {
-    const vectorIndex = getVectorIndex(c.env);
-    await vectorIndex.delete({
-      filter: `projectId = '${project.id}' AND userId = '${userId}'`,
-    });
-  } catch (err) {
-    console.error("Failed to delete project vector chunks:", err);
-  }
-
   const projectDocs = await db
     .select({ storageUrl: documents.storageUrl })
     .from(documents)
@@ -195,10 +173,11 @@ projectsRoute.delete("/:id", async (c) => {
 
   for (const doc of projectDocs) {
     if (doc.storageUrl) {
-      await removeStorageObject(doc.storageUrl, c.env);
+      await removeStorageObject(doc.storageUrl);
     }
   }
 
+  // Deleting project cascades to documents and document_chunks in Postgres
   await db.delete(projects).where(eq(projects.id, project.id));
   return c.json({ message: "Project deleted" });
 });
