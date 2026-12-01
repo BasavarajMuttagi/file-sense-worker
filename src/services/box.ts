@@ -15,16 +15,15 @@ export interface DocumentProcessingJob {
 }
 
 /**
- * Dispatches a document to an isolated EphemeralBox for downloading, OCR, chunking, and vector indexing.
- * API keys and database credentials are injected securely via process.env into the container.
+ * Dispatches a document to an isolated EphemeralBox for downloading, OCR, chunking, and Postgres indexing.
  */
 export async function dispatchDocumentProcessing(
-  env: Env,
   job: DocumentProcessingJob,
 ): Promise<void> {
-  const db = getDb(env);
+  const db = getDb();
+  const boxApiKey = process.env.UPSTASH_BOX_API_KEY;
 
-  if (!env.UPSTASH_BOX_API_KEY) {
+  if (!boxApiKey) {
     console.warn(
       "[Upstash Box] UPSTASH_BOX_API_KEY is not configured. Document will remain in 'created' state.",
     );
@@ -34,10 +33,9 @@ export async function dispatchDocumentProcessing(
   let box: EphemeralBox | null = null;
 
   try {
-    // 1. Generate presigned download URL for the uploaded document
     const downloadUrl = await getStoragePresignedDownloadUrl(
       job.storagePath,
-      env,
+      process.env,
       3600,
     );
 
@@ -47,18 +45,20 @@ export async function dispatchDocumentProcessing(
       );
     }
 
-    // 2. Create an isolated EphemeralBox with credentials and parameters injected into environment variables
     box = await EphemeralBox.create({
       runtime: "node",
       size: "small",
-      ttl: 600, // 10 minutes auto-delete guarantee
-      apiKey: env.UPSTASH_BOX_API_KEY,
+      ttl: 600,
+      apiKey: boxApiKey,
       env: {
-        SARVAM_API_KEY: env.SARVAM_API_KEY ?? "",
-        UPSTASH_VECTOR_REST_URL: env.UPSTASH_VECTOR_REST_URL ?? "",
-        UPSTASH_VECTOR_REST_TOKEN: env.UPSTASH_VECTOR_REST_TOKEN ?? "",
-        DATABASE_URL: env.DATABASE_URL ?? "",
-        DATABASE_TOKEN: env.TOKEN ?? "",
+        SARVAM_API_KEY: process.env.SARVAM_API_KEY ?? "",
+        OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY ?? "",
+        GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? "",
+        GEMINI_EMBEDDING_MODEL: process.env.GEMINI_EMBEDDING_MODEL ?? "",
+        EMBEDDING_API_URL: process.env.EMBEDDING_API_URL ?? "",
+        EMBEDDING_API_KEY: process.env.EMBEDDING_API_KEY ?? "",
+        EMBEDDING_MODEL: process.env.EMBEDDING_MODEL ?? "",
+        DATABASE_URL: process.env.DATABASE_URL ?? "",
         DOCUMENT_ID: job.documentId,
         DOWNLOAD_URL: downloadUrl,
         USER_ID: job.userId,
@@ -68,9 +68,10 @@ export async function dispatchDocumentProcessing(
       },
     });
 
-    console.log(`[EphemeralBox] Provisioned box ${box.id} for doc ${job.documentId}`);
+    console.log(
+      `[EphemeralBox] Provisioned box ${box.id} for doc ${job.documentId}`,
+    );
 
-    // 3. Write package.json and install SDK dependencies
     await box.files.write({
       path: "package.json",
       content: JSON.stringify(
@@ -79,8 +80,9 @@ export async function dispatchDocumentProcessing(
           type: "module",
           dependencies: {
             sarvamai: "^1.1.18",
-            "@upstash/vector": "^1.2.3",
-            "@libsql/client": "^0.18.0",
+            "@langchain/textsplitters": "^1.0.2",
+            "@langchain/core": "^1.5.1",
+            postgres: "^4.2.0",
           },
         },
         null,
@@ -88,12 +90,15 @@ export async function dispatchDocumentProcessing(
       ),
     });
 
-    const installRes = await box.exec.command("npm install --no-audit --no-fund");
+    const installRes = await box.exec.command(
+      "npm install --no-audit --no-fund",
+    );
     if (installRes.exitCode !== 0) {
-      throw new Error(`npm install failed with code ${installRes.exitCode}: ${installRes.stderr}`);
+      throw new Error(
+        `npm install failed with code ${installRes.exitCode}: ${installRes.stderr}`,
+      );
     }
 
-    // 4. Write runner script
     await box.files.write({
       path: "pipeline-runner.mjs",
       content: PIPELINE_RUNNER_SCRIPT,
@@ -101,7 +106,6 @@ export async function dispatchDocumentProcessing(
 
     console.log(`[EphemeralBox] Running pipeline for doc ${job.documentId}...`);
 
-    // 5. Execute runner script inside the EphemeralBox
     const run = await box.exec.command("node pipeline-runner.mjs");
 
     console.log(
@@ -115,10 +119,15 @@ export async function dispatchDocumentProcessing(
         .set({ status: "error" })
         .where(eq(documents.id, job.documentId));
     } else {
-      console.log(`[EphemeralBox] Successfully processed document ${job.documentId}`);
+      console.log(
+        `[EphemeralBox] Successfully processed document ${job.documentId}`,
+      );
     }
   } catch (err) {
-    console.error(`[EphemeralBox] Processing failed for doc ${job.documentId}:`, err);
+    console.error(
+      `[EphemeralBox] Processing failed for doc ${job.documentId}:`,
+      err,
+    );
     try {
       await db
         .update(documents)
@@ -128,7 +137,6 @@ export async function dispatchDocumentProcessing(
       console.error("Failed to update document status to error:", dbErr);
     }
   } finally {
-    // 7. Explicit cleanup: Delete the ephemeral box immediately upon finish
     if (box) {
       await box.delete().catch(() => {});
     }

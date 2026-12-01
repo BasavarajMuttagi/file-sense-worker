@@ -1,12 +1,14 @@
-import { getAuth } from "@clerk/hono";
 import { and, desc, eq, lt, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
+import { SarvamAIClient } from "sarvamai";
 
-import { getDb, projects, queries, documents } from "../db/index.js";
-import { getVectorIndex } from "../services/vector.js";
-import { FusionAlgorithm } from "@upstash/vector";
+import { documents, getDb, projects, queries } from "../db/index.js";
+import { requireAuth } from "../middleware/auth.js";
+import { generateEmbedding } from "../services/embeddings.js";
+import { hybridSearchChunks } from "../services/search.js";
+import type { AppEnv } from "../types/hono.js";
 import {
   type ChatMessage,
   createQuerySchema,
@@ -14,9 +16,9 @@ import {
   queryIdParamSchema,
 } from "../validators/query.js";
 
-import { Mistral } from "@mistralai/mistralai";
+const queriesRoute = new Hono<AppEnv>();
 
-const queriesRoute = new Hono<{ Bindings: Env }>();
+queriesRoute.use("*", requireAuth);
 
 interface SourceItem {
   id: string;
@@ -28,8 +30,6 @@ interface SourceItem {
   chunkIndex: number;
   snippet: string;
   score?: number;
-  isFirstChunkOfPage?: boolean;
-  isLastChunkOfPage?: boolean;
 }
 
 const defaultPrompt = `You are FileSense AI, a precision research assistant answering questions using ONLY the provided numbered sources.
@@ -39,15 +39,16 @@ Rules:
 2. Inline Citations: Include inline bracket citations (e.g., [1], [2]) directly after claims, referencing the numbered sources.
 3. Conciseness: Be direct, clear, and structured (using bullet points or concise paragraphs). Do not generate diagrams or code blocks unless the user explicitly requests one.`;
 
-function buildMistralMessages(
+function buildChatMessages(
   systemPrompt: string,
   history: ChatMessage[] | undefined,
   question: string,
   contextText: string,
 ): Array<{ role: "system" | "user" | "assistant"; content: string }> {
-  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
-    { role: "system", content: systemPrompt },
-  ];
+  const messages: Array<{
+    role: "system" | "user" | "assistant";
+    content: string;
+  }> = [{ role: "system", content: systemPrompt }];
 
   if (history && history.length > 0) {
     const recent = history.slice(-6);
@@ -67,68 +68,89 @@ function buildMistralMessages(
   return messages;
 }
 
-async function* streamMistralChatCompletion(
+async function* streamSarvamChatCompletion(
   question: string,
   contextText: string,
   apiKey: string,
   customSystemInstruction?: string,
   history?: ChatMessage[],
 ): AsyncGenerator<string, void, unknown> {
-  const client = new Mistral({ apiKey });
+  const client = new SarvamAIClient({ apiSubscriptionKey: apiKey });
   const systemPrompt = customSystemInstruction?.trim()
     ? `${defaultPrompt}\n\nAdditional System Instructions:\n${customSystemInstruction.trim()}`
     : defaultPrompt;
 
-  const messages = buildMistralMessages(systemPrompt, history, question, contextText);
+  const messages = buildChatMessages(
+    systemPrompt,
+    history,
+    question,
+    contextText,
+  );
 
-  const stream = await client.chat.stream({
-    model: "mistral-small-latest",
+  const stream = await client.chat.completions({
+    model: "sarvam-105b",
     messages,
     temperature: 0.5,
-    maxTokens: 10000,
-    safePrompt: true,
+    max_tokens: 4096,
+    stream: true,
   });
 
   for await (const chunk of stream) {
-    const delta = chunk.data?.choices?.[0]?.delta?.content;
+    const delta = chunk.choices?.[0]?.delta?.content;
     if (typeof delta === "string" && delta) {
       yield delta;
     }
   }
 }
 
-async function callMistralChatCompletion(
+async function callSarvamChatCompletion(
   question: string,
   contextText: string,
   apiKey: string,
   customSystemInstruction?: string,
   history?: ChatMessage[],
 ): Promise<string> {
-  const client = new Mistral({ apiKey });
+  const client = new SarvamAIClient({ apiSubscriptionKey: apiKey });
   const systemPrompt = customSystemInstruction?.trim()
     ? `${defaultPrompt}\n\nAdditional System Instructions:\n${customSystemInstruction.trim()}`
     : defaultPrompt;
 
-  const messages = buildMistralMessages(systemPrompt, history, question, contextText);
+  const messages = buildChatMessages(
+    systemPrompt,
+    history,
+    question,
+    contextText,
+  );
 
-  const response = await client.chat.complete({
-    model: "mistral-small-latest",
+  const response = await client.chat.completions({
+    model: "sarvam-105b",
     messages,
     temperature: 0.5,
-    maxTokens: 10000,
-    safePrompt: true,
+    max_tokens: 4096,
   });
 
   const content = response.choices?.[0]?.message?.content;
   return typeof content === "string" ? content.trim() : "";
 }
 
+function normalizeRrfScore(rawScore: number): number {
+  if (rawScore <= 0) return 0;
+  if (rawScore >= 0.2) return Math.min(1, Math.round(rawScore * 100) / 100);
+  const maxRrf = 2 / 61;
+  const singleRank1 = 1 / 61;
+  if (rawScore >= singleRank1) {
+    const ratio = Math.min(
+      1,
+      (rawScore - singleRank1) / (maxRrf - singleRank1),
+    );
+    return Math.round((0.8 + ratio * 0.18) * 100) / 100;
+  }
+  const ratio = Math.max(0, rawScore / singleRank1);
+  return Math.round((0.6 + ratio * 0.2) * 100) / 100;
+}
 
 queriesRoute.post("/", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const body = await c.req.json();
   const parsed = createQuerySchema.safeParse(body);
@@ -155,7 +177,7 @@ queriesRoute.post("/", async (c) => {
     c.req.header("Accept")?.includes("text/event-stream") ||
     c.req.query("stream") === "true";
 
-  const db = getDb(c.env);
+  const db = getDb();
 
   let projectDescription: string | null = null;
 
@@ -172,7 +194,6 @@ queriesRoute.post("/", async (c) => {
     projectDescription = project.description;
   }
 
-  // Check if project has any uploaded documents
   let hasDocuments = true;
   if (projectId) {
     const existingDocs = await db
@@ -183,13 +204,10 @@ queriesRoute.post("/", async (c) => {
     hasDocuments = existingDocs.length > 0;
   }
 
-  // Conversational Greeting Check: natural courteous response without empty document error
   const pureGreetingRegex =
     /^(hello|hi|hey|hiya|greetings|good morning|good afternoon|good evening|howdy|hola|yo|sup|what's up|whats up|who are you|what are you|what can you do)[\s!.,?]*$/i;
 
-  const isGreeting = pureGreetingRegex.test(question.trim());
-
-  if (isGreeting) {
+  if (pureGreetingRegex.test(question.trim())) {
     const greetingAnswer = hasDocuments
       ? "Hello! How can I help you explore the documents in this project today? Feel free to ask about any specific topics, summarize sections, or extract technical details with verified page citations."
       : "Hello! Welcome to FileSense. No documents have been uploaded to this project yet. Please upload or attach documents (such as PDF, DOCX, or text files) to get started, and I'll be happy to help answer your questions with verified citations.";
@@ -262,120 +280,51 @@ queriesRoute.post("/", async (c) => {
     );
   }
 
-  const filter = projectId
-    ? `userId = '${userId}' AND projectId = '${projectId}'`
-    : `userId = '${userId}'`;
-
-  // Context-aware vector retrieval query: if follow-up question is short/conversational, supplement with previous user turn
-  let vectorQueryText = question;
+  let searchQueryText = question;
   if (history && history.length > 0 && question.trim().length < 35) {
     const lastUserTurn = [...history].reverse().find((h) => h.role === "user");
     if (lastUserTurn?.content) {
-      vectorQueryText = `${lastUserTurn.content} ${question}`;
+      searchQueryText = `${lastUserTurn.content} ${question}`;
     }
   }
-
-  const mistralApiKey = c.env.MISTRAL_API_KEY;
 
   let retrievedChunks: SourceItem[] = [];
 
   try {
-    const vectorIndex = getVectorIndex(c.env);
-    const vectorResults = await vectorIndex.query<{
-      userId?: string;
-      projectId?: string;
-      docId?: string;
-      docName?: string;
-      page?: number;
-      pageStart?: number;
-      pageEnd?: number;
-      chunkIndex?: number;
-      text?: string;
-      type?: string;
-      isFirstChunkOfPage?: boolean;
-      isLastChunkOfPage?: boolean;
-      isOverlapped?: boolean;
-      uploadedAt?: string;
-    }>({
-      data: vectorQueryText,
-      topK: 15,
-      includeMetadata: true,
-      includeData: true,
-      filter,
-      fusionAlgorithm: FusionAlgorithm.DBSF,
+    const queryEmbedding = await generateEmbedding(
+      searchQueryText,
+      "RETRIEVAL_QUERY",
+    ).catch((err) => {
+      console.warn("Embedding generation failed, falling back to FTS:", err);
+      return null;
     });
 
-    retrievedChunks = (vectorResults || []).map((match) => {
-      const pageNum =
-        typeof match.metadata?.page === "number"
-          ? match.metadata.page
-          : typeof match.metadata?.pageStart === "number"
-            ? match.metadata.pageStart
-            : 1;
-
-      return {
-        id: String(match.id ?? ""),
-        docId: (match.metadata?.docId as string) ?? "",
-        docName: (match.metadata?.docName as string) || "Document",
-        page: pageNum,
-        pageStart: pageNum,
-        pageEnd: typeof match.metadata?.pageEnd === "number" ? match.metadata.pageEnd : pageNum,
-        chunkIndex: (match.metadata?.chunkIndex as number) ?? 0,
-        snippet: (typeof match.data === "string" && match.data) ? match.data : ((match.metadata?.text as string) ?? ""),
-        score: typeof match.score === "number" ? match.score : 0,
-        isFirstChunkOfPage: (match.metadata?.isFirstChunkOfPage as boolean) ?? (match.metadata?.chunkIndex === 0),
-        isLastChunkOfPage: (match.metadata?.isLastChunkOfPage as boolean) ?? false,
-      };
+    const results = await hybridSearchChunks({
+      userId,
+      projectId: projectId ?? undefined,
+      queryText: searchQueryText,
+      queryEmbedding,
+      limit: 15,
     });
+
+    retrievedChunks = results.map((r) => ({
+      id: r.id,
+      docId: r.docId,
+      docName: r.docName,
+      page: r.page,
+      pageStart: r.page,
+      pageEnd: r.page,
+      chunkIndex: r.chunkIndex,
+      snippet: r.snippet,
+      score: r.score,
+    }));
   } catch (err) {
-    console.error("Upstash hybrid vector search failed:", err);
+    console.error("Postgres hybrid search failed:", err);
   }
 
-  // 1. Adaptive Confidence Filtering:
-  // Detect if scores are RRF scores (Upstash Hybrid RRF scores are typically < 0.20) or Cosine similarity (0.0 - 1.0)
-  const isRRF = retrievedChunks.length > 0 && (retrievedChunks[0]?.score ?? 0) < 0.20;
-  let candidateChunks: SourceItem[] = [];
-
-  if (isRRF) {
-    // For Hybrid RRF, any match returned by Upstash meets relevance ranking
-    candidateChunks = retrievedChunks;
-  } else {
-    const highConfidenceChunks = retrievedChunks.filter((c) => (c.score ?? 0) >= 0.70);
-    if (highConfidenceChunks.length >= 2) {
-      candidateChunks = highConfidenceChunks;
-    } else {
-      candidateChunks = retrievedChunks.filter((c) => (c.score ?? 0) >= 0.55);
-    }
-    if (candidateChunks.length === 0 && retrievedChunks.length > 0) {
-      candidateChunks = retrievedChunks.slice(0, 3);
-    }
-  }
-
-  // 2. Context Continuity at Page Boundaries:
-  // If a high-confidence chunk is the last chunk of a page, check if the first chunk of the next page is in top-15
-  const candidateIds = new Set(candidateChunks.map((c) => c.id));
-  const initialCandidates = candidateChunks.slice();
-  for (const chunk of initialCandidates) {
-    if (chunk.isLastChunkOfPage && chunk.docId) {
-      const nextPage = chunk.page + 1;
-      const nextPageFirstChunk = retrievedChunks.find(
-        (rc) =>
-          rc.docId === chunk.docId &&
-          rc.page === nextPage &&
-          rc.isFirstChunkOfPage,
-      );
-      if (nextPageFirstChunk && !candidateIds.has(nextPageFirstChunk.id)) {
-        candidateChunks.push(nextPageFirstChunk);
-        candidateIds.add(nextPageFirstChunk.id);
-      }
-    }
-  }
-
-  // 3. Page-Level Deduplication & Capping (5–7 distinct pages max)
-  // Ensures we never return duplicate citations or duplicate text for the same page
   const seenPages = new Set<string>();
   const deduplicatedChunks: SourceItem[] = [];
-  for (const chunk of candidateChunks) {
+  for (const chunk of retrievedChunks) {
     const pageKey = `${chunk.docId}#page${chunk.page}`;
     if (!seenPages.has(pageKey)) {
       seenPages.add(pageKey);
@@ -385,8 +334,6 @@ queriesRoute.post("/", async (c) => {
 
   const selectedChunks = deduplicatedChunks.slice(0, 7);
 
-  // 4. Reordering by Document Sequence: (docId, page)
-  // Preserves natural reading order, avoids "relevance salad"
   selectedChunks.sort((a, b) => {
     if (a.docId !== b.docId) return a.docId.localeCompare(b.docId);
     return a.page - b.page;
@@ -396,7 +343,6 @@ queriesRoute.post("/", async (c) => {
     ? "I couldn't find relevant information in the provided documents to answer your question. Try rephrasing or asking something covered in your documents."
     : "No documents have been uploaded to this project yet. Please upload or attach documents first so I can analyze them and answer your questions.";
 
-  // Zero-result Guardrail: If no chunks met the confidence threshold, return grounded message immediately without calling LLM
   if (selectedChunks.length === 0) {
     if (shouldStream) {
       return streamSSE(c, async (stream) => {
@@ -466,19 +412,6 @@ queriesRoute.post("/", async (c) => {
     );
   }
 
-function normalizeRrfScore(rawScore: number): number {
-  if (rawScore <= 0) return 0;
-  if (rawScore >= 0.20) return Math.min(1, Math.round(rawScore * 100) / 100);
-  const maxRrf = 2 / 61;
-  const singleRank1 = 1 / 61;
-  if (rawScore >= singleRank1) {
-    const ratio = Math.min(1, (rawScore - singleRank1) / (maxRrf - singleRank1));
-    return Math.round((0.80 + ratio * 0.18) * 100) / 100;
-  }
-  const ratio = Math.max(0, rawScore / singleRank1);
-  return Math.round((0.60 + ratio * 0.20) * 100) / 100;
-}
-
   const mappedSources = selectedChunks.map((s) => ({
     docId: s.docId,
     title: s.docName,
@@ -487,7 +420,8 @@ function normalizeRrfScore(rawScore: number): number {
     pageStart: s.pageStart,
     pageEnd: s.pageEnd,
     chunkIndex: s.chunkIndex,
-    excerpt: s.snippet.length > 150 ? s.snippet.slice(0, 150) + "..." : s.snippet,
+    excerpt:
+      s.snippet.length > 150 ? s.snippet.slice(0, 150) + "..." : s.snippet,
     text: s.snippet,
     score: normalizeRrfScore(s.score ?? 0),
   }));
@@ -500,15 +434,12 @@ function normalizeRrfScore(rawScore: number): number {
     .join("\n\n");
 
   const instructionToPass =
-    systemInstruction ||
-    systemPrompt ||
-    projectDescription ||
-    undefined;
+    systemInstruction || systemPrompt || projectDescription || undefined;
 
-  // Real-time SSE Streaming Mode
+  const sarvamApiKey = process.env.SARVAM_API_KEY;
+
   if (shouldStream) {
     return streamSSE(c, async (stream) => {
-      // 1. Immediately emit sources event so UI can display source cards
       await stream.writeSSE({
         event: "sources",
         data: JSON.stringify(mappedSources),
@@ -516,12 +447,12 @@ function normalizeRrfScore(rawScore: number): number {
 
       let fullAnswer = "";
 
-      if (mistralApiKey) {
+      if (sarvamApiKey) {
         try {
-          const streamGen = streamMistralChatCompletion(
+          const streamGen = streamSarvamChatCompletion(
             question,
             contextText,
-            mistralApiKey,
+            sarvamApiKey,
             instructionToPass,
             history,
           );
@@ -534,7 +465,7 @@ function normalizeRrfScore(rawScore: number): number {
             });
           }
         } catch (llmErr) {
-          console.error("[Mistral SSE Stream Error]:", llmErr);
+          console.error("[Sarvam SSE Stream Error]:", llmErr);
           if (!fullAnswer) {
             fullAnswer = `Based on your indexed documents, here are the most relevant excerpts:\n\n${selectedChunks
               .map(
@@ -551,8 +482,7 @@ function normalizeRrfScore(rawScore: number): number {
       } else {
         fullAnswer = `Based on your indexed documents, here are the most relevant excerpts:\n\n${selectedChunks
           .map(
-            (s, i) =>
-              `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`,
+            (s, i) => `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`,
           )
           .join("\n\n")}`;
         await stream.writeSSE({
@@ -561,7 +491,6 @@ function normalizeRrfScore(rawScore: number): number {
         });
       }
 
-      // 2. Persist record to database
       try {
         const [queryRecord] = await db
           .insert(queries)
@@ -597,29 +526,25 @@ function normalizeRrfScore(rawScore: number): number {
     });
   }
 
-  // Standard Synchronous JSON Mode
   let answer = "";
 
-  if (mistralApiKey) {
+  if (sarvamApiKey) {
     try {
-      answer = await callMistralChatCompletion(
+      answer = await callSarvamChatCompletion(
         question,
         contextText,
-        mistralApiKey,
+        sarvamApiKey,
         instructionToPass,
         history,
       );
     } catch (llmErr) {
-      console.error("Mistral synthesis error:", llmErr);
+      console.error("Sarvam synthesis error:", llmErr);
     }
   }
 
   if (!answer) {
     answer = `Based on your indexed documents, here are the most relevant excerpts:\n\n${selectedChunks
-      .map(
-        (s, i) =>
-          `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`,
-      )
+      .map((s, i) => `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`)
       .join("\n\n")}`;
   }
 
@@ -635,28 +560,21 @@ function normalizeRrfScore(rawScore: number): number {
     })
     .returning();
 
-  if (!queryRecord) {
-    throw new HTTPException(500, { message: "Failed to save query record" });
-  }
-
   return c.json(
     {
-      id: queryRecord.id,
+      id: queryRecord?.id ?? crypto.randomUUID(),
       sessionId: finalSessionId,
-      question: queryRecord.question,
-      answer: queryRecord.answer,
-      sources: queryRecord.sources,
-      createdAt: queryRecord.createdAt,
+      question: queryRecord?.question ?? question.trim(),
+      answer: queryRecord?.answer ?? answer,
+      sources: queryRecord?.sources ?? mappedSources,
+      createdAt: queryRecord?.createdAt ?? new Date(),
     },
     201,
   );
 });
 
 queriesRoute.get("/", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const queryParams = c.req.query();
   const parsed = listQueriesQuerySchema.safeParse(queryParams);
@@ -667,7 +585,7 @@ queriesRoute.get("/", async (c) => {
   }
 
   const { projectId, sessionId, limit = 20, before } = parsed.data;
-  const db = getDb(c.env);
+  const db = getDb();
 
   if (projectId) {
     const [project] = await db
@@ -686,14 +604,19 @@ queriesRoute.get("/", async (c) => {
     conditions.push(eq(queries.projectId, projectId));
   }
   if (sessionId) {
-    const sessionCond = or(eq(queries.sessionId, sessionId), eq(queries.id, sessionId));
+    const sessionCond = or(
+      eq(queries.sessionId, sessionId),
+      eq(queries.id, sessionId),
+    );
     if (sessionCond) {
       conditions.push(sessionCond);
     }
   }
 
   if (before) {
-    const beforeDate = new Date(isNaN(Number(before)) ? before : Number(before));
+    const beforeDate = new Date(
+      isNaN(Number(before)) ? before : Number(before),
+    );
     if (!isNaN(beforeDate.getTime())) {
       conditions.push(lt(queries.createdAt, beforeDate));
     }
@@ -721,7 +644,6 @@ queriesRoute.get("/", async (c) => {
     qs.pop();
   }
 
-  // Reverse so the messages are in natural chronological order (oldest -> newest)
   const chronological = [...qs].reverse();
 
   return c.json({
@@ -732,17 +654,14 @@ queriesRoute.get("/", async (c) => {
 });
 
 queriesRoute.get("/sessions", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const projectId = c.req.query("projectId");
   if (!projectId) {
     throw new HTTPException(400, { message: "projectId is required" });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
 
   const rawQueries = await db
     .select({
@@ -770,8 +689,12 @@ queriesRoute.get("/sessions", async (c) => {
   for (const q of rawQueries) {
     const sId = q.sessionId || q.id;
     const existing = sessionMap.get(sId);
-    const qCreatedAtStr = q.createdAt instanceof Date ? q.createdAt.toISOString() : String(q.createdAt);
-    const qUpdatedAtStr = q.updatedAt instanceof Date ? q.updatedAt.toISOString() : qCreatedAtStr;
+    const qCreatedAtStr =
+      q.createdAt instanceof Date
+        ? q.createdAt.toISOString()
+        : String(q.createdAt);
+    const qUpdatedAtStr =
+      q.updatedAt instanceof Date ? q.updatedAt.toISOString() : qCreatedAtStr;
 
     if (!existing) {
       sessionMap.set(sId, {
@@ -783,8 +706,11 @@ queriesRoute.get("/sessions", async (c) => {
       });
     } else {
       existing.messageCount += 1;
-      existing.title = q.question; // earliest question because rawQueries is desc
-      if (new Date(qCreatedAtStr).getTime() < new Date(existing.createdAt).getTime()) {
+      existing.title = q.question;
+      if (
+        new Date(qCreatedAtStr).getTime() <
+        new Date(existing.createdAt).getTime()
+      ) {
         existing.createdAt = qCreatedAtStr;
       }
     }
@@ -798,10 +724,7 @@ queriesRoute.get("/sessions", async (c) => {
 });
 
 queriesRoute.get("/:id", async (c) => {
-  const { userId } = getAuth(c);
-  if (!userId) {
-    throw new HTTPException(401, { message: "Unauthorized" });
-  }
+  const userId = c.get("userId");
 
   const paramParsed = queryIdParamSchema.safeParse({ id: c.req.param("id") });
   if (!paramParsed.success) {
@@ -810,7 +733,7 @@ queriesRoute.get("/:id", async (c) => {
     });
   }
 
-  const db = getDb(c.env);
+  const db = getDb();
   const [queryRecord] = await db
     .select()
     .from(queries)
