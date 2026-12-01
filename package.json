@@ -1,33 +1,35 @@
 {
-  "name": "cloudflare-workers-openapi",
-  "version": "0.0.1",
+  "name": "file-sense-server",
+  "version": "2.0.0",
+  "type": "module",
   "scripts": {
-    "deploy": "wrangler deploy",
-    "dev": "wrangler dev",
-    "start": "wrangler dev",
-    "types": "wrangler types",
-    "secrets:upload": "node scripts/upload-secrets.mjs",
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:push": "drizzle-kit push",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@clerk/hono": "^0.1.76",
-    "@libsql/client": "^0.18.0",
-    "@mistralai/mistralai": "^2.6.4",
-    "@opentelemetry/api": "^1.9.1",
+    "@hono/node-server": "^2.1.11",
+    "@langchain/core": "^1.5.1",
+    "@langchain/textsplitters": "^1.0.2",
     "@tigrisdata/storage": "^3.21.0",
     "@upstash/box": "^0.7.2",
-    "@upstash/vector": "^1.2.3",
+    "dotenv": "^18.0.10",
     "drizzle-orm": "^1.0.0-rc.4",
-    "hono": "^4.12.12",
+    "hono": "^4.13.23",
+    "postgres": "^4.2.0",
     "sarvamai": "^1.1.18",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/node": "^25.9.5",
     "drizzle-kit": "^1.0.0-rc.4",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.2",
-    "wrangler": "^4.129.0"
+    "vitest": "^5.0.2"
   }
 }
