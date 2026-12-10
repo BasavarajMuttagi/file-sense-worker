@@ -51,10 +51,10 @@ export async function hybridSearchChunks(params: {
         LIMIT 25
       ),
       keyword_search AS (
-        SELECT id, ROW_NUMBER() OVER (ORDER BY content <@> ${queryText} ASC) AS rank
+        SELECT id, ROW_NUMBER() OVER (ORDER BY content <@> to_bm25query(${queryText}, 'chunks_bm25_idx') ASC) AS rank
         FROM ${documentChunks}
         WHERE user_id = ${userId} ${projectFilter}
-        ORDER BY content <@> ${queryText} ASC
+        ORDER BY content <@> to_bm25query(${queryText}, 'chunks_bm25_idx') ASC
         LIMIT 25
       )
       SELECT
@@ -103,10 +103,10 @@ export async function hybridSearchChunks(params: {
       page,
       chunk_index,
       content,
-      (-(content <@> ${queryText}))::float AS score
+      (-(content <@> to_bm25query(${queryText}, 'chunks_bm25_idx')))::float AS score
     FROM ${documentChunks}
     WHERE user_id = ${userId} ${projectFilter}
-    ORDER BY content <@> ${queryText} ASC
+    ORDER BY content <@> to_bm25query(${queryText}, 'chunks_bm25_idx') ASC
     LIMIT ${limit}
   `);
 

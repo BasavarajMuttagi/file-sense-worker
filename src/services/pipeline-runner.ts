@@ -163,16 +163,44 @@ async function extractPages(buffer, fileName, mimeType, sarvamApiKey) {
   }
 
   const results = await sarvam.docAi.getResults(jobId);
-  const rawPages = results.documents?.flatMap((d) => d.pages || []) || results.pages || [];
+  const rawPages =
+    results.documents?.flatMap((d) => d.pages || []) || results.pages || [];
 
   const pages = rawPages
-    .map((p, idx) => ({
-      pageNumber: p?.page_num ?? p?.page_number ?? idx + 1,
-      text: (p?.text || p?.content || "").trim(),
-    }))
-    .filter((p) => p.text.length > 0);
+    .map((p, idx) => {
+      if (!p) return null;
+      const pageNumber = p.page_num ?? p.page_number ?? idx + 1;
+      let text =
+        typeof p.text === "string" && p.text.trim() ? p.text.trim() : "";
+
+      if (!text && typeof p.content === "string" && p.content.trim()) {
+        text = p.content.trim();
+      }
+
+      if (!text && Array.isArray(p.blocks)) {
+        const parts = [];
+        for (const b of p.blocks) {
+          if (typeof b?.text === "string" && b.text.trim()) {
+            parts.push(b.text.trim());
+          } else if (typeof b?.content === "string" && b.content.trim()) {
+            parts.push(b.content.trim());
+          } else if (Array.isArray(b?.lines)) {
+            parts.push(
+              b.lines
+                .map((l) => (typeof l === "string" ? l : l?.text || ""))
+                .join(" "),
+            );
+          }
+        }
+        text = parts.filter(Boolean).join("\\n\\n");
+      }
+
+      return { pageNumber, text: text.trim() };
+    })
+    .filter((p) => p && p.text.length > 0);
 
   if (pages.length === 0) {
+    console.error("[Pipeline] Sarvam results shape:", JSON.stringify(results).slice(0, 500));
     throw new Error("Sarvam Doc AI returned zero readable pages");
   }
 

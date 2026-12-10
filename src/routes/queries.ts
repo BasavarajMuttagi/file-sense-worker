@@ -604,10 +604,13 @@ queriesRoute.get("/", async (c) => {
     conditions.push(eq(queries.projectId, projectId));
   }
   if (sessionId) {
-    const sessionCond = or(
-      eq(queries.sessionId, sessionId),
-      eq(queries.id, sessionId),
-    );
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        sessionId,
+      );
+    const sessionCond = isUuid
+      ? or(eq(queries.sessionId, sessionId), eq(queries.id, sessionId))
+      : eq(queries.sessionId, sessionId);
     if (sessionCond) {
       conditions.push(sessionCond);
     }
