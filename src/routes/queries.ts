@@ -1,10 +1,10 @@
-import { and, desc, eq, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, lt, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
 import { SarvamAIClient } from "sarvamai";
 
-import { documents, getDb, projects, queries } from "../db/index.js";
+import { documentChunks, documents, getDb, projects, queries } from "../db/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { generateEmbedding } from "../services/embeddings.js";
 import { hybridSearchChunks } from "../services/search.js";
@@ -35,9 +35,13 @@ interface SourceItem {
 const defaultPrompt = `You are FileSense AI, a precision research assistant answering questions using ONLY the provided numbered sources.
 
 Rules:
-1. Grounding: Answer strictly using facts from the Sources. If the sources do not contain sufficient information to answer the question, state clearly that the information is not available in the provided documents. Never speculate or extrapolate.
-2. Inline Citations: Include inline bracket citations (e.g., [1], [2]) directly after claims, referencing the numbered sources.
+1. Grounding: Answer strictly using facts from the Sources. If the sources do not contain sufficient information to answer the question, state clearly that the information is not available in the provided documents and do NOT include bracket citations (such as [1], [2]). Never speculate or extrapolate.
+2. Inline Citations: When answering from the Sources, include inline bracket citations (e.g., [1], [2]) directly after claims, referencing the numbered sources.
 3. Conciseness: Be direct, clear, and structured (using bullet points or concise paragraphs). Do not generate diagrams or code blocks unless the user explicitly requests one.`;
+
+function resolveFinalSources<T>(answer: string, sources: T[]): T[] {
+  return /\[\d+\]/.test(answer) ? sources : [];
+}
 
 function buildChatMessages(
   systemPrompt: string,
@@ -179,35 +183,56 @@ queriesRoute.post("/", async (c) => {
 
   const db = getDb();
 
+  const pureGreetingRegex =
+    /^(hello|hi|hey|hiya|greetings|good morning|good afternoon|good evening|howdy|hola|yo|sup|what's up|whats up|who are you|what are you|what can you do)[\s!.,?]*$/i;
+  const isGreeting = pureGreetingRegex.test(question.trim());
+
+  let searchQueryText = question;
+  if (history && history.length > 0 && question.trim().length < 35) {
+    const lastUserTurn = [...history].reverse().find((h) => h.role === "user");
+    if (lastUserTurn?.content) {
+      searchQueryText = `${lastUserTurn.content} ${question}`;
+    }
+  }
+
   let projectDescription: string | null = null;
+  let hasDocuments = true;
+  let precomputedEmbedding: number[] | null = null;
+
+  const [projectRows, existingDocsRows, embeddingResult] = await Promise.all([
+    projectId
+      ? db
+          .select({ id: projects.id, description: projects.description })
+          .from(projects)
+          .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
+          .limit(1)
+      : Promise.resolve(null),
+    projectId
+      ? db
+          .select({ id: documents.id })
+          .from(documents)
+          .where(eq(documents.projectId, projectId))
+          .limit(1)
+      : Promise.resolve(null),
+    !isGreeting
+      ? generateEmbedding(searchQueryText, "RETRIEVAL_QUERY").catch((err) => {
+          console.warn("Embedding generation failed, falling back to FTS:", err);
+          return null;
+        })
+      : Promise.resolve(null),
+  ]);
 
   if (projectId) {
-    const [project] = await db
-      .select({ id: projects.id, description: projects.description })
-      .from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
-      .limit(1);
-
+    const project = projectRows?.[0];
     if (!project) {
       throw new HTTPException(404, { message: "Project not found" });
     }
     projectDescription = project.description;
+    hasDocuments = (existingDocsRows?.length ?? 0) > 0;
   }
+  precomputedEmbedding = embeddingResult;
 
-  let hasDocuments = true;
-  if (projectId) {
-    const existingDocs = await db
-      .select({ id: documents.id })
-      .from(documents)
-      .where(eq(documents.projectId, projectId))
-      .limit(1);
-    hasDocuments = existingDocs.length > 0;
-  }
-
-  const pureGreetingRegex =
-    /^(hello|hi|hey|hiya|greetings|good morning|good afternoon|good evening|howdy|hola|yo|sup|what's up|whats up|who are you|what are you|what can you do)[\s!.,?]*$/i;
-
-  if (pureGreetingRegex.test(question.trim())) {
+  if (isGreeting) {
     const greetingAnswer = hasDocuments
       ? "Hello! How can I help you explore the documents in this project today? Feel free to ask about any specific topics, summarize sections, or extract technical details with verified page citations."
       : "Hello! Welcome to FileSense. No documents have been uploaded to this project yet. Please upload or attach documents (such as PDF, DOCX, or text files) to get started, and I'll be happy to help answer your questions with verified citations.";
@@ -280,30 +305,14 @@ queriesRoute.post("/", async (c) => {
     );
   }
 
-  let searchQueryText = question;
-  if (history && history.length > 0 && question.trim().length < 35) {
-    const lastUserTurn = [...history].reverse().find((h) => h.role === "user");
-    if (lastUserTurn?.content) {
-      searchQueryText = `${lastUserTurn.content} ${question}`;
-    }
-  }
-
   let retrievedChunks: SourceItem[] = [];
 
   try {
-    const queryEmbedding = await generateEmbedding(
-      searchQueryText,
-      "RETRIEVAL_QUERY",
-    ).catch((err) => {
-      console.warn("Embedding generation failed, falling back to FTS:", err);
-      return null;
-    });
-
     const results = await hybridSearchChunks({
       userId,
       projectId: projectId ?? undefined,
       queryText: searchQueryText,
-      queryEmbedding,
+      queryEmbedding: precomputedEmbedding,
       limit: 15,
     });
 
@@ -322,17 +331,66 @@ queriesRoute.post("/", async (c) => {
     console.error("Postgres hybrid search failed:", err);
   }
 
-  const seenPages = new Set<string>();
-  const deduplicatedChunks: SourceItem[] = [];
-  for (const chunk of retrievedChunks) {
+  // 1. Relative RRF score cutoff to drop weak/unrelated chunks
+  const topScore = retrievedChunks[0]?.score ?? 0;
+  const relevantChunks =
+    topScore > 0
+      ? retrievedChunks.filter((c) => (c.score ?? 0) >= topScore * 0.55)
+      : retrievedChunks;
+
+  // 2. Merge chunks from the same (docId, page) in chunkIndex order so we keep full page context
+  const pageGroups = new Map<string, SourceItem[]>();
+  for (const chunk of relevantChunks) {
     const pageKey = `${chunk.docId}#page${chunk.page}`;
-    if (!seenPages.has(pageKey)) {
-      seenPages.add(pageKey);
-      deduplicatedChunks.push(chunk);
-    }
+    const list = pageGroups.get(pageKey) ?? [];
+    list.push(chunk);
+    pageGroups.set(pageKey, list);
   }
 
-  const selectedChunks = deduplicatedChunks.slice(0, 7);
+  const mergedPages: SourceItem[] = [];
+  for (const group of pageGroups.values()) {
+    group.sort((a, b) => a.chunkIndex - b.chunkIndex);
+    const first = group[0]!;
+    const bestScore = Math.max(...group.map((g) => g.score ?? 0));
+    const mergedSnippet = group
+      .map((g) => g.snippet.trim())
+      .filter(Boolean)
+      .join("\n\n...\n\n");
+
+    mergedPages.push({
+      ...first,
+      snippet: mergedSnippet,
+      score: bestScore,
+    });
+  }
+
+  mergedPages.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  const selectedChunks = mergedPages.slice(0, 5);
+
+  // 3. Auto-Merging: if >= 2 chunks from the same page matched, expand to full page text in parallel
+  await Promise.all(
+    selectedChunks.map(async (pageItem) => {
+      const pageKey = `${pageItem.docId}#page${pageItem.page}`;
+      const matchedCount = pageGroups.get(pageKey)?.length ?? 0;
+      if (matchedCount >= 2 && pageItem.docId) {
+        const fullPageChunks = await db
+          .select({ content: documentChunks.content })
+          .from(documentChunks)
+          .where(
+            and(
+              eq(documentChunks.docId, pageItem.docId),
+              eq(documentChunks.page, pageItem.page),
+            ),
+          )
+          .orderBy(asc(documentChunks.chunkIndex));
+
+        if (fullPageChunks.length > 0) {
+          const combined = fullPageChunks.map((c) => c.content.trim()).join("\n\n");
+          pageItem.snippet = combined.slice(0, 8000);
+        }
+      }
+    }),
+  );
 
   selectedChunks.sort((a, b) => {
     if (a.docId !== b.docId) return a.docId.localeCompare(b.docId);
@@ -466,20 +524,10 @@ queriesRoute.post("/", async (c) => {
           }
         } catch (llmErr) {
           console.error("[Sarvam SSE Stream Error]:", llmErr);
-          if (!fullAnswer) {
-            fullAnswer = `Based on your indexed documents, here are the most relevant excerpts:\n\n${selectedChunks
-              .map(
-                (s, i) =>
-                  `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`,
-              )
-              .join("\n\n")}`;
-            await stream.writeSSE({
-              event: "token",
-              data: JSON.stringify({ text: fullAnswer }),
-            });
-          }
         }
-      } else {
+      }
+
+      if (!fullAnswer.trim()) {
         fullAnswer = `Based on your indexed documents, here are the most relevant excerpts:\n\n${selectedChunks
           .map(
             (s, i) => `[${i + 1}] ${s.docName} (Page ${s.page}): ${s.snippet}`,
@@ -491,25 +539,32 @@ queriesRoute.post("/", async (c) => {
         });
       }
 
+      const finalSources = resolveFinalSources(fullAnswer, mappedSources);
+
       try {
-        const [queryRecord] = await db
-          .insert(queries)
-          .values({
-            userId,
-            projectId: projectId ?? null,
-            sessionId: finalSessionId,
-            question: question.trim(),
-            answer: fullAnswer,
-            sources: mappedSources,
-          })
-          .returning();
+        let savedId: string | null = null;
+        if (fullAnswer.trim().length > 0) {
+          const [queryRecord] = await db
+            .insert(queries)
+            .values({
+              userId,
+              projectId: projectId ?? null,
+              sessionId: finalSessionId,
+              question: question.trim(),
+              answer: fullAnswer,
+              sources: finalSources,
+            })
+            .returning();
+          savedId = queryRecord?.id ?? null;
+        }
 
         await stream.writeSSE({
           event: "done",
           data: JSON.stringify({
-            id: queryRecord?.id ?? null,
+            id: savedId,
             sessionId: finalSessionId,
             answer: fullAnswer,
+            sources: finalSources,
           }),
         });
       } catch (dbErr) {
@@ -520,6 +575,7 @@ queriesRoute.post("/", async (c) => {
             id: null,
             sessionId: finalSessionId,
             answer: fullAnswer,
+            sources: finalSources,
           }),
         });
       }
@@ -548,6 +604,8 @@ queriesRoute.post("/", async (c) => {
       .join("\n\n")}`;
   }
 
+  const finalSources = resolveFinalSources(answer, mappedSources);
+
   const [queryRecord] = await db
     .insert(queries)
     .values({
@@ -556,7 +614,7 @@ queriesRoute.post("/", async (c) => {
       sessionId: finalSessionId,
       question: question.trim(),
       answer,
-      sources: mappedSources,
+      sources: finalSources,
     })
     .returning();
 

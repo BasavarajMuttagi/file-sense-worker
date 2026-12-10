@@ -77,19 +77,30 @@ async function main() {
       await sql\`DELETE FROM document_chunks WHERE doc_id = \${documentId}\`;
 
       const embeddings = await generateEmbeddingsBatch(chunks.map((c) => c.content));
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        const embedding = embeddings[i];
-        const vectorLiteral = "[" + embedding.join(",") + "]";
-        await sql\`
-          INSERT INTO document_chunks (
-            user_id, project_id, doc_id, doc_name, page, chunk_index, content, embedding
-          ) VALUES (
-            \${userId}, \${projectId}, \${documentId}, \${fileName},
-            \${chunk.page}, \${chunk.chunkIndex}, \${chunk.content}, \${vectorLiteral}::vector
-          )
-        \`;
-      }
+      const userIds = chunks.map(() => userId);
+      const projectIds = chunks.map(() => projectId);
+      const docIds = chunks.map(() => documentId);
+      const docNames = chunks.map(() => fileName);
+      const pageNums = chunks.map((c) => c.page);
+      const chunkIndices = chunks.map((c) => c.chunkIndex);
+      const contents = chunks.map((c) => c.content);
+      const vectors = embeddings.map((e) => "[" + e.join(",") + "]");
+
+      await sql\`
+        INSERT INTO document_chunks (
+          user_id, project_id, doc_id, doc_name, page, chunk_index, content, embedding
+        )
+        SELECT * FROM unnest(
+          \${sql.array(userIds)}::uuid[],
+          \${sql.array(projectIds)}::uuid[],
+          \${sql.array(docIds)}::uuid[],
+          \${sql.array(docNames)}::text[],
+          \${sql.array(pageNums)}::int[],
+          \${sql.array(chunkIndices)}::int[],
+          \${sql.array(contents)}::text[],
+          \${sql.array(vectors)}::vector[]
+        )
+      \`;
       console.log(\`[Pipeline] Indexed \${chunks.length} chunks into Postgres\`);
     }
 
@@ -195,7 +206,8 @@ async function extractPages(buffer, fileName, mimeType, sarvamApiKey) {
         text = parts.filter(Boolean).join("\\n\\n");
       }
 
-      return { pageNumber, text: text.trim() };
+      text = text.replace(/<no_text>/gi, "").trim();
+      return { pageNumber, text };
     })
     .filter((p) => p && p.text.length > 0);
 
